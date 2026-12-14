@@ -244,13 +244,15 @@ def _emit_build_job(out, env_lines, steps, target):
 
 
 # Floating tags used by the build job, pinned to full commit SHAs
-# (frostyard/core ADR-0021). Each SHA is the commit the floating tag pointed
-# at when it was pinned, so pinning changed nothing that runs.
+# (frostyard/core ADR-0021). The keys are the floating tags in upstream's
+# builds.yml; the values are newer major releases on Node 24, not the commits
+# those tags point at, so the build does not run the deprecated Node 20
+# actions.
 PINNED_ACTIONS = {
     'actions/checkout@v4':
-        'actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0',
+        'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
     'actions/upload-artifact@v4':
-        'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2',
+        'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2',
 }
 
 
@@ -679,7 +681,7 @@ RELEASE_JOB_LINES = r"""
 
     steps:
       - name: Download Artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: debian-trixie-amd64
           path: ./dist
@@ -798,7 +800,7 @@ FORKY_RELEASE_JOB_LINES = r"""
 
     steps:
       - name: Download Artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: debian-forky-amd64
           path: ./dist
