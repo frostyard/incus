@@ -1,10 +1,9 @@
 """Tests for sync-docker-build.py and the release checks it emits.
 
-Standard library only: no PyYAML, no other dependency. The generator is run as
-a script against a temporary copy of the layout (`.github/workflows/builds.yml`
-plus the generator itself), so no test writes to the repository. The release
-package checks are extracted from the generated workflow with plain text
-parsing and run with `bash` against fake `.deb` files and a stub `dpkg-deb`.
+The generator tests use only the Python standard library and run against a
+temporary copy of the layout (`.github/workflows/builds.yml` plus the generator
+itself). The release package checks are extracted from the generated workflow
+and run with `bash` against minimal `.deb` files built with `dpkg-deb`.
 
 Run them with:
 
@@ -315,26 +314,7 @@ class GeneratorFailTests(GeneratorTestCase):
 
 
 class ReleaseCheckTests(GeneratorTestCase):
-    """The `Check the packages` scripts, run with fake .deb files.
-
-    `dpkg-deb` is stubbed: it answers `-f FILE Field` from a sidecar file
-    `FILE.fields` that holds `Field=value` lines, so a test case states the
-    package name, version and architecture of each fake `.deb` directly.
-    """
-
-    STUB = '''#!/bin/sh
-set -eu
-if [ "$1" != "-f" ]; then
-  echo "stub dpkg-deb: unsupported arguments: $*" >&2
-  exit 2
-fi
-fields="$2.fields"
-if [ ! -f "$fields" ]; then
-  echo "stub dpkg-deb: no field file for $2" >&2
-  exit 1
-fi
-sed -n "s/^$3=//p" "$fields" | head -n 1
-'''
+    """Run the `Check the packages` scripts against minimal .debs."""
 
     @classmethod
     def setUpClass(cls):
@@ -353,28 +333,28 @@ sed -n "s/^$3=//p" "$fields" | head -n 1
         dist = os.path.join(root, 'dist')
         os.makedirs(dist)
         for stem, package, version, arch in debs:
-            path = os.path.join(dist, stem + '.deb')
-            with open(path, 'w', encoding='utf-8') as f:
-                f.write('not a real package\n')
-            with open(path + '.fields', 'w', encoding='utf-8') as f:
-                f.write('Package=%s\nVersion=%s\nArchitecture=%s\n'
+            package_dir = os.path.join(root, stem)
+            control_dir = os.path.join(package_dir, 'DEBIAN')
+            os.makedirs(control_dir)
+            os.chmod(control_dir, 0o755)
+            with open(os.path.join(control_dir, 'control'), 'w',
+                      encoding='utf-8') as f:
+                f.write('Package: %s\nVersion: %s\nArchitecture: %s\n'
+                        'Maintainer: Incus Tests <test@example.invalid>\n'
+                        'Description: Release check fixture\n'
                         % (package, version, arch))
-
-        stub_dir = os.path.join(root, 'bin')
-        os.makedirs(stub_dir)
-        stub = os.path.join(stub_dir, 'dpkg-deb')
-        with open(stub, 'w', encoding='utf-8') as f:
-            f.write(self.STUB)
-        os.chmod(stub, 0o755)
+            process = subprocess.run(
+                ['dpkg-deb', '--root-owner-group', '--build', package_dir,
+                 os.path.join(dist, stem + '.deb')],
+                capture_output=True, text=True)
+            self.assertEqual(process.returncode, 0, process.stderr)
 
         script = os.path.join(root, 'check.sh')
         with open(script, 'w', encoding='utf-8') as f:
             f.write(self.scripts[job])
 
         output_path = os.path.join(root, 'github_output')
-        env = dict(os.environ)
-        env['PATH'] = stub_dir + os.pathsep + env.get('PATH', '/usr/bin:/bin')
-        env['GITHUB_OUTPUT'] = output_path
+        env = dict(os.environ, GITHUB_OUTPUT=output_path)
 
         process = subprocess.run(['bash', script], cwd=root, env=env,
                                  capture_output=True, text=True)
@@ -383,24 +363,40 @@ sed -n "s/^$3=//p" "$fields" | head -n 1
 
     @staticmethod
     def debs(version, package_names=None, arch='amd64', stems=None):
-        """A full release set of fake .deb entries for `version`."""
-        names = list(package_names if package_names is not None
-                     else RELEASE_PACKAGES)
-        names += [''] * (5 - len(names))
+        """Release .deb entries for `version`."""
+        names = package_names if package_names is not None else RELEASE_PACKAGES
         if stems is None:
-            stems = [n or 'filler' for n in names]
+            stems = names
         return [(stem, name, version, arch)
                 for stem, name in zip(stems, names)]
 
-    # -- forky ------------------------------------------------------------
+    def test_release_version_coherence(self):
+        cases = [
+            ('release', TRIXIE_VERSION, '1:7.6-debian13-202611131201',
+             TRIXIE_TAG),
+            ('release-forky', FORKY_VERSION, '1:7.6-debian14-202611131201~deb14',
+             FORKY_TAG),
+        ]
+        for job, version, later_version, tag in cases:
+            debs = self.debs(version)
+            with self.subTest(job=job, case='one build'):
+                process, output = self.run_check(job, debs)
+                self.assertEqual(process.returncode, 0,
+                                 'the check rejected a valid release:\n%s\n%s'
+                                 % (process.stdout, process.stderr))
+                self.assertEqual(output, 'tag=%s\n' % tag)
 
-    def test_forky_accepts_a_valid_release(self):
-        process, output = self.run_check('release-forky',
-                                         self.debs(FORKY_VERSION))
-        self.assertEqual(process.returncode, 0,
-                         'the check rejected a valid release:\n%s\n%s'
-                         % (process.stdout, process.stderr))
-        self.assertEqual(output, 'tag=%s\n' % FORKY_TAG)
+            # Only the UI package comes from a different build of this suite.
+            mixed = [(stem, name, later_version if name == 'incus-ui-canonical'
+                      else v, arch) for stem, name, v, arch in debs]
+            with self.subTest(job=job, case='mixed builds'):
+                process, output = self.run_check(job, mixed)
+                self.assertNotEqual(process.returncode, 0,
+                                    'the check accepted mixed build versions')
+                self.assertIn('::error::', process.stdout)
+                self.assertIn('but another package has %s' % version,
+                              process.stdout)
+                self.assertEqual(output, '', 'the check wrote a release tag')
 
     def test_forky_rejects(self):
         cases = {
@@ -409,9 +405,7 @@ sed -n "s/^$3=//p" "$fields" | head -n 1
                 'expected the packages: %s; found: none'
                 % ' '.join(RELEASE_PACKAGES)),
             'missing package': (
-                self.debs(FORKY_VERSION,
-                          RELEASE_PACKAGES[:4],
-                          stems=RELEASE_PACKAGES[:4]),
+                self.debs(FORKY_VERSION, RELEASE_PACKAGES[:4]),
                 'expected the packages: %s; found: %s'
                 % (' '.join(RELEASE_PACKAGES),
                    ' '.join(RELEASE_PACKAGES[:4]))),
@@ -427,11 +421,6 @@ sed -n "s/^$3=//p" "$fields" | head -n 1
                           stems=['incus', 'incus-base', 'incus-client',
                                  'incus-extra', 'incus-client-2']),
                 'expected the packages: %s' % ' '.join(RELEASE_PACKAGES)),
-            'mixed versions': (
-                self.debs(FORKY_VERSION)[:4]
-                + [('incus-ui-canonical', 'incus-ui-canonical',
-                    '1:7.6-debian14-202611131201~deb14', 'amd64')],
-                'but another package has %s' % FORKY_VERSION),
             'wrong architecture': (
                 self.debs(FORKY_VERSION, arch='arm64'),
                 'is built for arm64, not amd64'),
@@ -455,16 +444,6 @@ sed -n "s/^$3=//p" "$fields" | head -n 1
                 self.assertIn(message, process.stdout)
                 self.assertEqual(output, '',
                                  'the check wrote a tag for: %s' % label)
-
-    # -- trixie -----------------------------------------------------------
-
-    def test_trixie_accepts_a_valid_release(self):
-        process, output = self.run_check('release',
-                                         self.debs(TRIXIE_VERSION))
-        self.assertEqual(process.returncode, 0,
-                         'the check rejected a valid release:\n%s\n%s'
-                         % (process.stdout, process.stderr))
-        self.assertEqual(output, 'tag=%s\n' % TRIXIE_TAG)
 
     def test_trixie_rejects_a_wrong_version_marker(self):
         process, output = self.run_check(
